@@ -4,8 +4,9 @@
 //
 // A photo is handled in up to two steps. `cutout` removes the background and
 // keeps the piece in the middle of what is left. When the page later learns
-// where the piece is, because the tagger answered with a box around it,
-// `refine` cuts the same photo again inside that box.
+// where the piece is, because the tagger answered with a box around it, points
+// on it and points on the other things in the photo, `refine` checks the
+// cutout against them and cuts the same photo again when they disagree.
 
 import { AutoModel, AutoProcessor, env, RawImage } from './vendor/transformers.min.js';
 
@@ -28,6 +29,12 @@ const FIRM = 245;
 
 /** Lowest score at which the picker's answer to a single point is believed. */
 const SURE = 0.75;
+
+/** Lowest score at which its answer is believed when it was told several points. */
+const UNSURE = 0.5;
+
+/** A shape smaller than this share of what was kept around the point is a detail of the piece. */
+const PART = 0.15;
 
 /** A box around the piece is widened by this share of its size on each side. */
 const BOX_MARGIN = 0.03;
@@ -201,6 +208,22 @@ function joinedTo(mask, point, width, height) {
   return joined;
 }
 
+/** The parts of `mask` that are joined to any of the points, or null when none is on it. */
+function joinedToAny(mask, points, width, height) {
+  let joined = null;
+  for (const point of points) {
+    if (joined != null && joined[point.y * width + point.x]) continue;
+    const part = joinedTo(mask, point, width, height);
+    if (part == null) continue;
+    if (joined == null) {
+      joined = part;
+    } else {
+      for (let i = 0; i < part.length; i++) joined[i] |= part[i];
+    }
+  }
+  return joined;
+}
+
 /** The largest group of joined pixels of `mask`, or null when the mask is empty. */
 function largestPart(mask, width, height) {
   const size = width * height;
@@ -275,27 +298,38 @@ async function lookAt(picker, photo) {
 }
 
 /**
- * Asks the picker for the object around a point, or for the object in a box.
- * It answers with a few shapes, from a part of the object to the whole of it,
- * each with a score.
+ * Asks the picker for an object. It is told where the object is with points
+ * on it (`yes`), points on other things (`no`) and a box around it, in any
+ * combination, and answers with a few shapes, from a part of the object to
+ * the whole of it, each with a score.
  *
- * For a point the best scored shape is taken, and only when the picker is
- * sure of it, because a point on stripes or on a print gets unsure answers,
- * often a single stripe. A box says how far the object reaches, so among the
- * shapes scored close to the best, the one that covers the most of the box is
- * taken, and a shape much smaller than the box is a part of the object only.
- * A shape that lies largely on the background is not an object.
+ * A single point is all the first cut has. Its best scored shape is taken,
+ * and only when the picker is sure of it, because a point on stripes or on a
+ * print gets unsure answers, often a single stripe. It can also be sure of a
+ * detail of a print, so a shape that is a small part of what the background
+ * model kept around the point is not taken either.
+ *
+ * With more to go by, the shapes scored close to the best are compared. A
+ * shape with a point of another thing on it is out. Of the rest, the one with
+ * the most points of the piece on it is taken, and among equals the one that
+ * covers the most. It has to have at least half of those points on it. A
+ * shape much smaller than the box is a part of the object only, and a shape
+ * that lies largely on the background is not an object.
  */
-async function pickPiece(view, solid, point, box, width, height) {
+async function pickPiece(view, solid, { yes = [], no = [], box = null }, width, height) {
   const { processor, network } = view.picker;
-  const inputs = await processor(
+  const guided = box != null || no.length > 0 || yes.length > 1;
+  const where = {};
+  if (yes.length + no.length > 0) {
+    where.input_points = [[[...yes, ...no].map((point) => [point.x, point.y])]];
+    where.input_labels = [[[...yes.map(() => 1), ...no.map(() => 0)]]];
+  }
+  if (box != null) where.input_boxes = [[[box.left, box.top, box.right, box.bottom]]];
+  const { pixel_values, original_sizes, reshaped_input_sizes, ...prompt } = await processor(
     view.image,
-    box == null
-      ? { input_points: [[[[point.x, point.y]]]], input_labels: [[[1]]] }
-      : { input_boxes: [[[box.left, box.top, box.right, box.bottom]]] },
+    where,
   );
-  const { pixel_values, original_sizes, reshaped_input_sizes, ...where } = inputs;
-  const outputs = await network({ ...view.seen, ...where });
+  const outputs = await network({ ...view.seen, ...prompt });
   const [shapes] = await processor.post_process_masks(
     outputs.pred_masks,
     original_sizes,
@@ -309,15 +343,28 @@ async function pickPiece(view, solid, point, box, width, height) {
   for (let k = 1; k < scores.length; k++) {
     if (scores[k] > scores[best]) best = k;
   }
-  if (box == null && scores[best] < SURE) return null;
+  // A box alone gets low scores for good shapes, so those are judged by their fit only.
+  const pointed = yes.length + no.length > 0;
+  if (pointed && scores[best] < (guided ? UNSURE : SURE)) return null;
 
+  const at = (point) => point.y * width + point.x;
+  let least = 0;
+  if (!guided) {
+    const around = joinedTo(solid, yes[0], width, height);
+    for (let i = 0; around != null && i < size; i++) least += around[i];
+    least *= PART;
+  }
   let chosen = null;
+  let chosenHits = -1;
   let most = 0;
   for (let k = 0; k < scores.length; k++) {
-    if (box == null ? k !== best : scores[k] < scores[best] - 0.1) continue;
+    if (guided ? scores[k] < scores[best] - 0.1 : k !== best) continue;
     const answer = shapes.data.subarray(k * size, (k + 1) * size);
+    if (no.some((point) => answer[at(point)])) continue;
     const shape =
-      box == null ? joinedTo(answer, point, width, height) : largestPart(answer, width, height);
+      yes.length > 0
+        ? joinedToAny(answer, yes, width, height)
+        : largestPart(answer, width, height);
     if (shape == null) continue;
     let area = 0;
     let onBackground = 0;
@@ -345,8 +392,11 @@ async function pickPiece(view, solid, point, box, width, height) {
       const boxArea = (box.right - box.left) * (box.bottom - box.top);
       if ((right - left) * (bottom - top) < boxArea * 0.5) continue;
     }
+    const hits = yes.filter((point) => shape[at(point)]).length;
     const inPlace = area - onBackground - outside;
-    if (inPlace > most) {
+    if (inPlace < least || hits * 2 < yes.length) continue;
+    if (hits > chosenHits || (hits === chosenHits && inPlace > most)) {
+      chosenHits = hits;
       most = inPlace;
       chosen = shape;
     }
@@ -409,9 +459,16 @@ function alike(a, b, common = 0.4) {
  * - A sliver of the same colors that touches the piece was left out by the
  *   picker's rough outline.
  * Everything else is another object: a second garment, a pillow, a slipper.
+ *
+ * When the tagger said where things are, its word comes first: a shape with a
+ * point of the piece on it belongs, and one with a point of another thing on
+ * it does not.
  */
-function addOwnParts(piece, wide, solid, pixels, width, height) {
+function addOwnParts(piece, wide, solid, pixels, width, height, yes = [], no = []) {
   const size = width * height;
+  const marked = new Map();
+  for (const point of yes) marked.set(point.y * width + point.x, 1);
+  for (const point of no) marked.set(point.y * width + point.x, 2);
   const queue = new Int32Array(size);
   let pieceArea = 0;
   for (let i = 0; i < size; i++) {
@@ -428,6 +485,7 @@ function addOwnParts(piece, wide, solid, pixels, width, height) {
     let touchesPiece = false;
     let touchesFrame = false;
     let opacity = 0;
+    let named = 0;
     seen[start] = 1;
     queue[tail++] = start;
     const visit = (i) => {
@@ -442,6 +500,7 @@ function addOwnParts(piece, wide, solid, pixels, width, height) {
       const i = queue[head];
       const x = i % width;
       opacity += pixels[i * 4 + 3];
+      if (marked.size > 0) named |= marked.get(i) ?? 0;
       if (x === 0 || x === width - 1 || i < width || i + width >= size) touchesFrame = true;
       if (x > 0) visit(i - 1);
       if (x < width - 1) visit(i + 1);
@@ -453,7 +512,8 @@ function addOwnParts(piece, wide, solid, pixels, width, height) {
     const pair = sameColors && share >= 0.35 && share <= 3;
     const part = !touchesFrame && share >= 0.02 && share <= 0.6 && opacity / tail >= 235;
     const sliver = sameColors && share < 0.02;
-    if (pair || (touchesPiece && (part || sliver))) {
+    const own = named === 1 || (named === 0 && (pair || (touchesPiece && (part || sliver))));
+    if (own) {
       for (let m = 0; m < tail; m++) piece[queue[m]] = 1;
       added = true;
     }
@@ -582,21 +642,57 @@ function dropHaze(wide, pixels, width, height) {
 }
 
 /**
+ * Makes the soft parts of the piece opaque. The background model is unsure
+ * of a dark sleeve on a dark sheet and leaves it half transparent, or lets it
+ * fade out toward its end. Where the picker's outline says the piece is, a
+ * pixel in a color that the opaque part of the piece has plenty of becomes
+ * opaque as well. The rim of the outline is left as it is, because the picker
+ * draws it roughly, and so is what the background model removed entirely,
+ * because the gap between a sleeve and the body is inside the outline too.
+ */
+function firmUp(piece, wide, pixels, width, height) {
+  const size = width * height;
+  const members = new Int32Array(size);
+  let firm = 0;
+  let solid = 0;
+  for (let i = 0; i < size; i++) {
+    if (!wide[i]) continue;
+    const alpha = pixels[i * 4 + 3];
+    if (alpha >= SOLID) solid++;
+    if (alpha >= FIRM) members[firm++] = i;
+  }
+  if (firm === 0 || firm < solid * 0.3) return;
+  const { shares } = colorsOf(pixels, members, firm);
+
+  const outside = new Uint8Array(size);
+  for (let i = 0; i < size; i++) outside[i] = piece[i] && wide[i] ? 0 : 1;
+  const inside = distanceTo(outside, width, height);
+  const rim = Math.max(2, Math.round(Math.max(width, height) * 0.003)) * 3;
+  for (let i = 0; i < size; i++) {
+    const p = i * 4;
+    if (inside[i] <= rim || pixels[p + 3] < ALPHA_FLOOR || pixels[p + 3] >= FIRM) continue;
+    const color = ((pixels[p] >> 5) << 6) | ((pixels[p + 1] >> 5) << 3) | (pixels[p + 2] >> 5);
+    if (shares[color] >= 0.02) pixels[p + 3] = 255;
+  }
+}
+
+/**
  * Leaves one piece in the cutout. The background model keeps everything that
  * stands out from the background, so a second garment next to the piece, a
  * pillow or a slipper would stay in the picture. The picker outlines the
  * piece, and the rest is made transparent, together with the haze that is
  * left where the background was unclear.
  *
- * Without a box, the piece is the object in the middle of what was kept. When
- * the picker is missing or unsure, the whole shape around the middle is kept,
- * and only what is apart from it goes. With a box, the piece is the object in
- * the box, and null is returned when the picker finds none.
+ * Without a guide, the piece is the object in the middle of what was kept.
+ * When the picker is missing or unsure, the whole shape around the middle is
+ * kept, and only what is apart from it goes. A guide says where the piece is:
+ * points on it (`yes`), points on other things (`no`) and a box around it.
+ * With a guide, null is returned when the picker finds no piece.
  *
  * Returns how the piece was found, which solid pixels were kept and how many
  * were removed.
  */
-async function keepOnePiece(view, pixels, width, height, box) {
+async function keepOnePiece(view, pixels, width, height, guide) {
   const size = width * height;
   const solid = new Uint8Array(size);
   const background = new Uint8Array(size);
@@ -609,10 +705,10 @@ async function keepOnePiece(view, pixels, width, height, box) {
   const toBackground = distanceTo(background, width, height, true);
 
   let piece = null;
-  let how = 'box';
-  if (box != null) {
+  let how = 'guide';
+  if (guide != null) {
     try {
-      piece = view == null ? null : await pickPiece(view, solid, null, box, width, height);
+      piece = view == null ? null : await pickPiece(view, solid, guide, width, height);
     } catch {
       // The earlier cutout stays.
     }
@@ -622,7 +718,7 @@ async function keepOnePiece(view, pixels, width, height, box) {
     if (middle == null) return { how: 'nothing', kept: solid, removed: 0 };
     if (view != null) {
       try {
-        piece = await pickPiece(view, solid, middle, null, width, height);
+        piece = await pickPiece(view, solid, { yes: [middle] }, width, height);
       } catch {
         // The shape around the middle is used instead.
       }
@@ -633,10 +729,12 @@ async function keepOnePiece(view, pixels, width, height, box) {
 
   const reach = Math.max(3, Math.round(Math.max(width, height) * 0.006));
   let wide = widenToEdge(piece, toBackground, width, height, reach);
-  if (addOwnParts(piece, wide, solid, pixels, width, height)) {
+  if (addOwnParts(piece, wide, solid, pixels, width, height, guide?.yes, guide?.no)) {
     wide = widenToEdge(piece, toBackground, width, height, reach);
   }
   dropHaze(wide, pixels, width, height);
+  // Without the picker's outline there is nothing to say what the soft parts are.
+  if (how !== 'shape') firmUp(piece, wide, pixels, width, height);
 
   // The outline against another object is softened over three pixels.
   const across = new Uint16Array(size);
@@ -844,7 +942,7 @@ async function cutout(id, request) {
     // Share of the photo that was kept, to spot empty or failed cutouts.
     coverage: (cut.bounds.width * cut.bounds.height) / (width * height),
     // How the piece was told from other objects: 'picker', or 'shape' when the
-    // picker was missing or unsure.
+    // picker was missing or unsure. A second cut answers 'guide'.
     found: found.how,
     ms: {
       model: Math.round(loaded - started),
@@ -855,43 +953,78 @@ async function cutout(id, request) {
 }
 
 /**
- * Cuts the last photo again around a box. The box is given in shares of the
- * picture that was sent for tagging, and is made a little larger here because
- * a box that cuts into the piece makes the picker cut it too.
+ * Checks the last cutout against what the tagger said and cuts the photo
+ * again when they disagree. The tagger says where the piece is in the picture
+ * it was sent: a box around it, points on it (`on`) and points on the other
+ * things in the picture (`off`), all in shares of that picture.
+ *
+ * The photo is cut again when a point of another thing lies on what was kept,
+ * when a point of the piece lies on something that was removed, or when the
+ * box does not fit: the picker was unsure, or its piece reaches outside the
+ * box or is much smaller. The picker is then asked with all of it at once.
+ * A box that takes up nearly the whole picture says nothing and is left out,
+ * and a box is made a little larger, because one that cuts into the piece
+ * makes the picker cut it too.
  *
  * Answers `unchanged` when the first cutout stays: the photo is no longer
- * kept, the box takes up nearly the whole picture, which means the picture
- * showed the piece alone, the picker was sure of a piece that fits the box,
- * or the picker finds no piece in the box.
+ * kept, nothing disagrees, or the picker finds no piece.
  */
 async function refine(id, request) {
   const photo = last;
-  const asked = request.box;
-  const share = (asked.right - asked.left) * (asked.bottom - asked.top);
-  if (
-    photo == null ||
-    photo.id !== request.of ||
-    photo.view == null ||
-    !(share >= 0.02 && share < 0.92)
-  ) {
+  if (photo == null || photo.id !== request.of || photo.view == null) {
     self.postMessage({ id, type: 'result', unchanged: true });
     return;
   }
   const started = performance.now();
-  const { shown, width, height } = photo;
-  const padX = (asked.right - asked.left) * BOX_MARGIN;
-  const padY = (asked.bottom - asked.top) * BOX_MARGIN;
-  const box = {
-    left: Math.max(0, shown.left + (asked.left - padX) * shown.width),
-    top: Math.max(0, shown.top + (asked.top - padY) * shown.height),
-    right: Math.min(width - 1, shown.left + (asked.right + padX) * shown.width),
-    bottom: Math.min(height - 1, shown.top + (asked.bottom + padY) * shown.height),
+  const { shown, width, height, everything, kept } = photo;
+  const inPhoto = (point) => ({
+    x: Math.min(width - 1, Math.max(0, Math.round(shown.left + point.x * shown.width))),
+    y: Math.min(height - 1, Math.max(0, Math.round(shown.top + point.y * shown.height))),
+  });
+  const isSolid = (point) => everything[(point.y * width + point.x) * 4 + 3] >= SOLID;
+  const isKept = (point) => kept[point.y * width + point.x] === 1;
+  // A point of the piece that just misses it is moved onto it.
+  const reach = Math.round(Math.max(width, height) * 0.01);
+  const ontoSolid = (point) => {
+    if (isSolid(point)) return point;
+    for (let r = 2; r <= reach; r += 2) {
+      for (let k = 0; k < 8; k++) {
+        const near = {
+          x: Math.round(point.x + r * Math.cos((k * Math.PI) / 4)),
+          y: Math.round(point.y + r * Math.sin((k * Math.PI) / 4)),
+        };
+        if (near.x < 0 || near.y < 0 || near.x >= width || near.y >= height) continue;
+        if (isSolid(near)) return near;
+      }
+    }
+    return null;
   };
+  const yes = (request.on ?? []).map((point) => ontoSolid(inPhoto(point))).filter(Boolean);
+  const no = (request.off ?? []).map(inPhoto).filter(isSolid);
+
+  let box = null;
+  const asked = request.box;
+  if (asked != null) {
+    const share = (asked.right - asked.left) * (asked.bottom - asked.top);
+    if (share >= 0.02 && share < 0.92) {
+      const padX = (asked.right - asked.left) * BOX_MARGIN;
+      const padY = (asked.bottom - asked.top) * BOX_MARGIN;
+      box = {
+        left: Math.max(0, shown.left + (asked.left - padX) * shown.width),
+        top: Math.max(0, shown.top + (asked.top - padY) * shown.height),
+        right: Math.min(width - 1, shown.left + (asked.right + padX) * shown.width),
+        bottom: Math.min(height - 1, shown.top + (asked.bottom + padY) * shown.height),
+      };
+    }
+  }
+
+  const wrong = no.some(isKept) || yes.some((point) => !isKept(point));
+  const misfit = box != null && (photo.how !== 'picker' || !fitsBox(kept, box, width, height));
   let cut = null;
   let found = null;
-  if (photo.how !== 'picker' || !fitsBox(photo.kept, box, width, height)) {
-    const pixels = photo.everything.slice();
-    found = await keepOnePiece(photo.view, pixels, width, height, box);
+  if ((wrong || misfit) && (yes.length > 0 || box != null)) {
+    const pixels = everything.slice();
+    found = await keepOnePiece(photo.view, pixels, width, height, { yes, no, box });
     cut = found == null ? null : await encode(pixels, width, height, request.maxOutput);
   }
   if (cut == null) {
