@@ -24,10 +24,11 @@ self.addEventListener('push', (event) => {
   } catch {
     // A message that is not JSON is shown with the default text.
   }
+  const italian = (self.navigator.language || '').toLowerCase().startsWith('it');
   // Every push has to show a notification, or the browser withdraws the permission.
   event.waitUntil(
     self.registration.showNotification(notification.title || 'Suggesty', {
-      body: notification.body || "Today's outfit is ready.",
+      body: notification.body || (italian ? "L'outfit di oggi è pronto." : "Today's outfit is ready."),
       icon: new URL('icon-192.png', scope).href,
       // A new notification replaces the one from the day before.
       tag: 'morning',
